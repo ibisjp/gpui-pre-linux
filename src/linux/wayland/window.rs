@@ -1457,6 +1457,76 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    /// Text around the cursor and the selection for `zwp_text_input_v3.set_surrounding_text`
+    /// (IME reconversion, #182; modified by ibis inc.). `None` without an input handler, without
+    /// a selection, or while a composition is in progress (the marked text is in the document then
+    /// and would confuse the input method).
+    pub(crate) fn get_ime_surrounding(&self) -> Option<super::surrounding_text::SurroundingText> {
+        use super::surrounding_text::{build_surrounding_text, query_range};
+        let mut state = self.state.borrow_mut();
+        let mut input_handler = state.input_handler.take()?;
+        drop(state);
+        let result = (|| {
+            if input_handler.marked_text_range().is_some() {
+                return None;
+            }
+            let selection = input_handler.selected_text_range(false)?;
+            let mut adjusted = None;
+            let wanted = query_range(&selection.range);
+            let text = input_handler.text_for_range(wanted.clone(), &mut adjusted)?;
+            let text_start = adjusted.map_or(wanted.start, |range| range.start);
+            Some(build_surrounding_text(
+                &text,
+                text_start,
+                &selection.range,
+                selection.reversed,
+            ))
+        })();
+        self.state.borrow_mut().input_handler = Some(input_handler);
+        result
+    }
+
+    /// Applies `zwp_text_input_v3.delete_surrounding_text`: removes `before_bytes` UTF-8 bytes before
+    /// the cursor and `after_bytes` after it (the cursor is the moving end of the selection). The
+    /// input method sends it when it starts a reconversion, before the new preedit (#182; modified
+    /// by ibis inc.).
+    pub(crate) fn delete_ime_surrounding(&self, before_bytes: u32, after_bytes: u32) {
+        use super::surrounding_text::delete_lengths_utf16;
+        if self.is_blocked() {
+            return;
+        }
+        // One UTF-16 unit is at least one UTF-8 byte, and the protocol text is at most 4000 bytes.
+        const REACH: usize = 4000;
+        let mut state = self.state.borrow_mut();
+        let Some(mut input_handler) = state.input_handler.take() else {
+            return;
+        };
+        drop(state);
+        if let Some(selection) = input_handler.selected_text_range(false) {
+            let head = if selection.reversed {
+                selection.range.start
+            } else {
+                selection.range.end
+            };
+            let mut adjusted = None;
+            let before = input_handler
+                .text_for_range(head.saturating_sub(REACH)..head, &mut adjusted)
+                .unwrap_or_default();
+            let after = input_handler
+                .text_for_range(head..head + REACH, &mut adjusted)
+                .unwrap_or_default();
+            let (before_units, after_units) =
+                delete_lengths_utf16(&before, &after, before_bytes, after_bytes);
+            if before_units + after_units > 0 {
+                input_handler.replace_text_in_range(
+                    Some(head - before_units..head + after_units),
+                    "",
+                );
+            }
+        }
+        self.state.borrow_mut().input_handler = Some(input_handler);
+    }
+
     pub fn get_ime_area(&self) -> Option<Bounds<Pixels>> {
         let mut state = self.state.borrow_mut();
         let mut bounds: Option<Bounds<Pixels>> = None;

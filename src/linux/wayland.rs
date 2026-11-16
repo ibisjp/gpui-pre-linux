@@ -5,6 +5,7 @@ mod display;
 mod pen_input;
 mod popup;
 mod serial;
+mod surrounding_text;
 mod window;
 
 /// Contains Types for configuring layer_shell surfaces.

@@ -1013,7 +1013,8 @@ impl Clipboard {
     ) -> Result<()> {
         let format = self.image_format_atom(image.format);
         let data = vec![ClipboardData {
-            bytes: image.bytes,
+            // Modified by ibis inc.: Image::bytes is shared (Arc<[u8]>, ibisOffice #323)
+            bytes: image.bytes.to_vec(),
             format: self.inner.atoms.PNG__MIME,
         }];
         self.inner.write(data, selection, wait)

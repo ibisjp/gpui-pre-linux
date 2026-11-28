@@ -130,7 +130,8 @@ impl<T: ReceiveData> DataOffer<T> {
             if let Some(bytes) = self.read_bytes(connection, mime_type) {
                 let id = hash(&bytes);
                 return Some(ClipboardItem {
-                    entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
+                    // Modified by ibis inc.: Image::bytes is shared (Arc<[u8]>, ibisOffice #323)
+                    entries: vec![ClipboardEntry::Image(Image { format, bytes: bytes.into(), id })],
                 });
             }
         }

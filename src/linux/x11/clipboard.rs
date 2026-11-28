@@ -1053,7 +1053,7 @@ impl Clipboard {
                 return Ok(ClipboardItem::new_image(&Image {
                     id,
                     format: image_format,
-                    bytes,
+                    bytes: bytes.into(),
                 }));
             }
         }

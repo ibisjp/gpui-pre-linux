@@ -1,6 +1,6 @@
 // Modified by ibis inc. for ibisOffice (2026-10-18): xim 0.5.0 instead of zed-xim (resetting the input context is sent as
 // `Request::ResetIc`, which zed-xim's `reset_ic` did).
-// Modified by ibis inc. for ibisOffice (2026-12-01, #349): the input style comes from XimHandler::input_style (chosen from the styles the server offers).
+// Modified by ibis inc. for ibisOffice (2026-12-01, #349): the input style comes from XimHandler::input_style (chosen from the styles the server offers); over-the-spot brings the spot to the caret before each key press.
 use anyhow::{Context as _, anyhow};
 use ashpd::WindowIdentifier;
 use calloop::{
@@ -1463,6 +1463,31 @@ impl X11Client {
                 let (mut ximc, mut xim_handler) = state.take_xim()?;
                 drop(state);
                 xim_handler.window = event.event;
+                // Over-the-spot (PreeditPosition): the input method draws the preedit itself, at the spot we
+                // gave it, and the application hears nothing while composing, so the spot is brought to the
+                // caret before each key reaches the input method.
+                if matches!(event, xproto::KeyPressEvent { response_type: xproto::KEY_PRESS_EVENT, .. })
+                    && xim_handler.input_style.contains(xim::InputStyle::PREEDIT_POSITION)
+                    && let Some(scaled_area) = self.get_window(event.event).and_then(|w| w.get_ime_area())
+                {
+                    let ic_attributes = ximc
+                        .build_ic_attributes()
+                        .push(xim::AttributeName::InputStyle, xim_handler.input_style)
+                        .push(xim::AttributeName::ClientWindow, xim_handler.window)
+                        .push(xim::AttributeName::FocusWindow, xim_handler.window)
+                        .nested_list(xim::AttributeName::PreeditAttributes, |b| {
+                            b.push(
+                                xim::AttributeName::SpotLocation,
+                                xim::Point {
+                                    x: u32::from(scaled_area.origin.x + scaled_area.size.width) as i16,
+                                    y: u32::from(scaled_area.origin.y + scaled_area.size.height) as i16,
+                                },
+                            );
+                        })
+                        .build();
+                    ximc.set_ic_values(xim_handler.im_id, xim_handler.ic_id, ic_attributes)
+                        .log_err();
+                }
                 ximc.forward_event(
                     xim_handler.im_id,
                     xim_handler.ic_id,

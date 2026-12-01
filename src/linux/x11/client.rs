@@ -1,5 +1,6 @@
 // Modified by ibis inc. for ibisOffice (2026-10-18): xim 0.5.0 instead of zed-xim (resetting the input context is sent as
 // `Request::ResetIc`, which zed-xim's `reset_ic` did).
+// Modified by ibis inc. for ibisOffice (2026-12-01, #349): the input style comes from XimHandler::input_style (chosen from the styles the server offers).
 use anyhow::{Context as _, anyhow};
 use ashpd::WindowIdentifier;
 use calloop::{
@@ -291,10 +292,7 @@ impl X11ClientStatePtr {
         let scaled_bounds = bounds.scale(state.scale_factor);
         let ic_attributes = ximc
             .build_ic_attributes()
-            .push(
-                xim::AttributeName::InputStyle,
-                xim::InputStyle::PREEDIT_CALLBACKS,
-            )
+            .push(xim::AttributeName::InputStyle, xim_handler.input_style)
             .push(xim::AttributeName::ClientWindow, xim_handler.window)
             .push(xim::AttributeName::FocusWindow, xim_handler.window)
             .nested_list(xim::AttributeName::PreeditAttributes, |b| {
@@ -756,7 +754,7 @@ impl X11Client {
         };
         let mut ic_attributes = ximc
             .build_ic_attributes()
-            .push(AttributeName::InputStyle, InputStyle::PREEDIT_CALLBACKS)
+            .push(AttributeName::InputStyle, xim_handler.input_style)
             .push(AttributeName::ClientWindow, xim_handler.window)
             .push(AttributeName::FocusWindow, xim_handler.window);
 
@@ -1511,10 +1509,7 @@ impl X11Client {
         if let Some(scaled_area) = window.get_ime_area() {
             let ic_attributes = ximc
                 .build_ic_attributes()
-                .push(
-                    xim::AttributeName::InputStyle,
-                    xim::InputStyle::PREEDIT_CALLBACKS,
-                )
+                .push(xim::AttributeName::InputStyle, xim_handler.input_style)
                 .push(xim::AttributeName::ClientWindow, xim_handler.window)
                 .push(xim::AttributeName::FocusWindow, xim_handler.window)
                 .nested_list(xim::AttributeName::PreeditAttributes, |b| {

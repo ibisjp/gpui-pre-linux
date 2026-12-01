@@ -1,3 +1,6 @@
+// Modified by ibis inc. for ibisOffice (2026-12-01, #349): the input style of the input
+// context is chosen from the styles the XIM server offers (on-the-spot when it has
+// PreeditCallbacks, otherwise over-the-spot) instead of always asking for PreeditCallbacks.
 use std::default::Default;
 
 use x11rb::protocol::{Event, xproto};
@@ -9,7 +12,45 @@ pub enum XimCallbackEvent {
     XimCommitEvent(xproto::Window, String),
 }
 
+/// Reads the server's `QueryInputStyle` value: `n_styles: u16`, an unused `u16`, then
+/// `n_styles` styles of `u32` (little endian, as the connection of this client is).
+pub fn parse_input_styles(bytes: &[u8]) -> Vec<InputStyle> {
+    let Some(head) = bytes.get(..4) else {
+        return Vec::new();
+    };
+    let count = u16::from_le_bytes([head[0], head[1]]) as usize;
+    bytes[4..]
+        .chunks_exact(4)
+        .take(count)
+        .map(|c| InputStyle::from_bits_truncate(u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+        .collect()
+}
+
+/// Chooses the input style for the input context from the styles the server offers.
+/// On-the-spot (PreeditCallbacks: the application draws the preedit in the document) when
+/// the server offers it, as before; otherwise over-the-spot (PreeditPosition: the server
+/// draws the preedit at the XNSpotLocation we give it at the caret). Only styles that need
+/// no status area or status callbacks are usable. The result is always one the server
+/// offered, except when it offers nothing usable: then PreeditCallbacks, the old behaviour.
+pub fn choose_input_style(offered: &[InputStyle]) -> InputStyle {
+    let status_ok = [
+        InputStyle::empty(),
+        InputStyle::STATUS_NOTHING,
+        InputStyle::STATUS_NONE,
+    ];
+    for preedit in [InputStyle::PREEDIT_CALLBACKS, InputStyle::PREEDIT_POSITION] {
+        for status in status_ok {
+            let wanted = preedit | status;
+            if offered.contains(&wanted) {
+                return wanted;
+            }
+        }
+    }
+    InputStyle::PREEDIT_CALLBACKS
+}
+
 pub struct XimHandler {
+    pub input_style: InputStyle,
     pub im_id: u16,
     pub ic_id: u16,
     pub connected: bool,
@@ -20,6 +61,7 @@ pub struct XimHandler {
 impl XimHandler {
     pub fn new() -> Self {
         Self {
+            input_style: InputStyle::PREEDIT_CALLBACKS,
             im_id: Default::default(),
             ic_id: Default::default(),
             connected: false,
@@ -44,11 +86,14 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         &mut self,
         client: &mut C,
         input_method_id: u16,
-        _attributes: AHashMap<AttributeName, Vec<u8>>,
+        attributes: AHashMap<AttributeName, Vec<u8>>,
     ) -> Result<(), ClientError> {
+        if let Some(bytes) = attributes.get(&AttributeName::QueryInputStyle) {
+            self.input_style = choose_input_style(&parse_input_styles(bytes));
+        }
         let ic_attributes = client
             .build_ic_attributes()
-            .push(AttributeName::InputStyle, InputStyle::PREEDIT_CALLBACKS)
+            .push(AttributeName::InputStyle, self.input_style)
             .push(AttributeName::ClientWindow, self.window)
             .push(AttributeName::FocusWindow, self.window)
             .build();
@@ -129,5 +174,57 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
             String::from(preedit_string),
         ));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(styles: &[u32]) -> Vec<u8> {
+        let mut v = (styles.len() as u16).to_le_bytes().to_vec();
+        v.extend([0, 0]);
+        for s in styles {
+            v.extend(s.to_le_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn the_style_list_is_read() {
+        let got = parse_input_styles(&bytes(&[0x0104, 0x0808]));
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].bits(), 0x0104);
+        assert!(parse_input_styles(&[1]).is_empty());
+        assert!(parse_input_styles(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_server_with_callbacks_keeps_on_the_spot() {
+        let got = parse_input_styles(&bytes(&[0x0004, 0x0002, 0x0408]));
+        assert_eq!(choose_input_style(&got), InputStyle::PREEDIT_CALLBACKS);
+        let got = parse_input_styles(&bytes(&[0x0404, 0x0402]));
+        assert_eq!(
+            choose_input_style(&got),
+            InputStyle::PREEDIT_CALLBACKS | InputStyle::STATUS_NOTHING
+        );
+    }
+
+    #[test]
+    fn a_server_without_callbacks_falls_to_over_the_spot() {
+        // What fcitx5 5.1.7 offers.
+        let got = parse_input_styles(&bytes(&[0x0104, 0x0404, 0x0804, 0x0408, 0x0808]));
+        assert_eq!(
+            choose_input_style(&got),
+            InputStyle::PREEDIT_POSITION | InputStyle::STATUS_NOTHING
+        );
+        let got = parse_input_styles(&bytes(&[0x0104, 0x0808]));
+        assert_eq!(choose_input_style(&got), InputStyle::PREEDIT_CALLBACKS);
+    }
+
+    #[test]
+    fn callbacks_with_a_status_callback_only_is_not_usable() {
+        let got = parse_input_styles(&bytes(&[0x0202, 0x0004]));
+        assert_eq!(choose_input_style(&got), InputStyle::PREEDIT_POSITION);
     }
 }

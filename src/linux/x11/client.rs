@@ -1,6 +1,7 @@
 // Modified by ibis inc. for ibisOffice (2026-10-18): xim 0.5.0 instead of zed-xim (resetting the input context is sent as
 // `Request::ResetIc`, which zed-xim's `reset_ic` did).
 // Modified by ibis inc. for ibisOffice (2026-12-01, #349): the input style comes from XimHandler::input_style (chosen from the styles the server offers); over-the-spot brings the spot to the caret before each key press.
+// Modified by ibis inc. for ibisOffice (2026-12-05): the `InputStyle` import is used (it was unused: the one use named it by its path).
 use anyhow::{Context as _, anyhow};
 use ashpd::WindowIdentifier;
 use calloop::{
@@ -1467,7 +1468,7 @@ impl X11Client {
                 // gave it, and the application hears nothing while composing, so the spot is brought to the
                 // caret before each key reaches the input method.
                 if matches!(event, xproto::KeyPressEvent { response_type: xproto::KEY_PRESS_EVENT, .. })
-                    && xim_handler.input_style.contains(xim::InputStyle::PREEDIT_POSITION)
+                    && xim_handler.input_style.contains(InputStyle::PREEDIT_POSITION)
                     && let Some(scaled_area) = self.get_window(event.event).and_then(|w| w.get_ime_area())
                 {
                     let ic_attributes = ximc

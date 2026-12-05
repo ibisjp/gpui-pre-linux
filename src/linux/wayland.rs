@@ -39,5 +39,7 @@ pub(super) fn to_shape(style: CursorStyle) -> Shape {
         CursorStyle::DragLink => Shape::Alias,
         CursorStyle::DragCopy => Shape::Copy,
         CursorStyle::ContextualMenu => Shape::ContextMenu,
+        // Modified by ibis inc.: the move cursor (ibisOffice K0142).
+        CursorStyle::Move => Shape::Move,
     }
 }

@@ -1118,6 +1118,8 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
         CursorStyle::DragLink => &["alias"],
         CursorStyle::DragCopy => &["copy"],
         CursorStyle::ContextualMenu => &["context-menu"],
+        // Modified by ibis inc.: the move cursor (ibisOffice K0142).
+        CursorStyle::Move => &["move", "fleur", "all-scroll"],
     }
 }
 

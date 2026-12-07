@@ -1458,8 +1458,8 @@ impl PlatformWindow for X11Window {
     // Added by ibis inc. (2026-12-07, K0191): X11 puts the window at `origin` (logical, as `bounds().origin`).
     fn move_to(&mut self, origin: Point<Pixels>) {
         let state = self.0.state.borrow();
-        let origin = origin.to_device_pixels(state.scale_factor);
-        let (x, y) = (origin.x.0, origin.y.0);
+        // A point has no `to_device_pixels` (a size and bounds have): scale each coordinate as `Bounds::to_device_pixels` does.
+        let (x, y) = ((f32::from(origin.x) * state.scale_factor).round() as i32, (f32::from(origin.y) * state.scale_factor).round() as i32);
 
         check_reply(
             || format!("X11 ConfigureWindow failed. x: {}, y: {}", x, y),

@@ -108,6 +108,11 @@ impl PlatformWindow for HeadlessWindow {
         self.0.borrow_mut().bounds.size = size;
     }
 
+    // Added by ibis inc. (2026-12-07, K0191).
+    fn move_to(&mut self, origin: Point<Pixels>) {
+        self.0.borrow_mut().bounds.origin = origin;
+    }
+
     fn scale_factor(&self) -> f32 {
         1.0
     }

@@ -1683,6 +1683,9 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().bounds.size
     }
 
+    // Added by ibis inc. (2026-12-07, K0191): Wayland gives a program no way to place its window (the compositor does), so this does nothing.
+    fn move_to(&mut self, _origin: Point<Pixels>) {}
+
     fn resize(&mut self, size: Size<Pixels>) {
         let state = self.borrow();
         let state_ptr = self.0.clone();

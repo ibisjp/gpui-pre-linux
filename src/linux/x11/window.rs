@@ -1455,6 +1455,20 @@ impl PlatformWindow for X11Window {
         xcb_flush(&self.0.xcb);
     }
 
+    // Added by ibis inc. (2026-12-07, K0191): X11 puts the window at `origin` (logical, as `bounds().origin`).
+    fn move_to(&mut self, origin: Point<Pixels>) {
+        let state = self.0.state.borrow();
+        let origin = origin.to_device_pixels(state.scale_factor);
+        let (x, y) = (origin.x.0, origin.y.0);
+
+        check_reply(
+            || format!("X11 ConfigureWindow failed. x: {}, y: {}", x, y),
+            self.0.xcb.configure_window(self.0.x_window, &xproto::ConfigureWindowAux::new().x(x).y(y)),
+        )
+        .log_err();
+        xcb_flush(&self.0.xcb);
+    }
+
     fn scale_factor(&self) -> f32 {
         self.0.state.borrow().scale_factor
     }

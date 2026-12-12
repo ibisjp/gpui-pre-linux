@@ -2,6 +2,9 @@
 // Modified by ibis inc. for ibisOffice (2026-12-12, K0233/#353): set initial `_NET_WM_STATE`
 // via `change_property32` before `map_window` (EWMH withdrawn window), sending `_NET_WM_STATE`
 // `ClientMessage` only after mapping.
+// Modified by ibis inc. for ibisOffice (2026-12-13, K0184): set `_NET_WM_USER_TIME = 0`
+// (`CARDINAL` 32-bit) before `map_window` when `WindowParams.focus == false` so EWMH X11 WMs
+// do not focus or raise background windows.
 use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
@@ -64,6 +67,7 @@ x11rb::atom_manager! {
         WM_CHANGE_STATE,
         WM_TRANSIENT_FOR,
         _NET_WM_PID,
+        _NET_WM_USER_TIME,
         _NET_WM_NAME,
         _NET_WM_ICON,
         _NET_WM_STATE,
@@ -89,6 +93,15 @@ x11rb::atom_manager! {
         _GTK_EDGE_CONSTRAINTS,
         _NET_CLIENT_LIST_STACKING,
     }
+}
+
+/// EWMH `_NET_WM_USER_TIME` value to set before `map_window` when creating a window.
+///
+/// Per EWMH, the special value `0` on a newly mapped window requests that the window manager
+/// not initially focus or raise the window (`WindowParams.focus == false`, e.g. `--background`).
+/// When `focus` is `true`, no `_NET_WM_USER_TIME` property is forced so normal WM activation applies.
+fn initial_user_time(focus: bool) -> Option<u32> {
+    (!focus).then_some(0)
 }
 
 fn query_render_extent(
@@ -573,6 +586,19 @@ impl X11WindowState {
                     &[pid],
                 ),
             )?;
+
+            if let Some(user_time) = initial_user_time(params.focus) {
+                check_reply(
+                    || "X11 ChangeProperty for _NET_WM_USER_TIME failed.",
+                    xcb.change_property32(
+                        xproto::PropMode::REPLACE,
+                        x_window,
+                        atoms._NET_WM_USER_TIME,
+                        xproto::AtomEnum::CARDINAL,
+                        &[user_time],
+                    ),
+                )?;
+            }
 
             let reply = get_reply(|| "X11 GetGeometry failed.", xcb.get_geometry(x_window))?;
             if reply.x == 0 && reply.y == 0 {
@@ -2147,8 +2173,14 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::{WmHintPropertyState, update_pre_map_wm_state_atoms};
+    use super::{WmHintPropertyState, initial_user_time, update_pre_map_wm_state_atoms};
     use x11rb::protocol::xproto;
+
+    #[test]
+    fn initial_user_time_is_zero_only_when_focus_is_false() {
+        assert_eq!(initial_user_time(false), Some(0));
+        assert_eq!(initial_user_time(true), None);
+    }
 
     #[test]
     fn pre_map_wm_state_sets_and_toggles_maximized_preserving_existing_atoms() {

@@ -1,3 +1,7 @@
+// Modified by ibis inc. for ibisOffice (2026-12-07, K0191): added X11 window positioning (`set_origin`).
+// Modified by ibis inc. for ibisOffice (2026-12-12, K0233/#353): set initial `_NET_WM_STATE`
+// via `change_property32` before `map_window` (EWMH withdrawn window), sending `_NET_WM_STATE`
+// `ClientMessage` only after mapping.
 use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
@@ -277,6 +281,9 @@ pub struct X11WindowState {
     background_appearance: WindowBackgroundAppearance,
     maximized_vertical: bool,
     maximized_horizontal: bool,
+    /// Whether `map_window` has been requested (EWMH requires initial `_NET_WM_STATE` to be set via
+    /// `ChangeProperty` while withdrawn, and `ClientMessage` only once mapped).
+    mapped: bool,
     hidden: bool,
     active: bool,
     /// Owned by the client's `WindowRef`, which combines the mapped state with
@@ -839,6 +846,7 @@ impl X11WindowState {
                 fullscreen: false,
                 maximized_vertical: false,
                 maximized_horizontal: false,
+                mapped: false,
                 hidden: false,
                 appearance,
                 handle,
@@ -911,10 +919,40 @@ impl Drop for X11Window {
     }
 }
 
+#[derive(Clone, Copy)]
 enum WmHintPropertyState {
     // Remove = 0,
     // Add = 1,
     Toggle = 2,
+}
+
+/// Computes the next `_NET_WM_STATE` atom list for a withdrawn (not-yet-mapped) X11 window.
+fn update_pre_map_wm_state_atoms(
+    current: &[u32],
+    wm_hint_property_state: WmHintPropertyState,
+    prop1: u32,
+    prop2: u32,
+) -> Vec<u32> {
+    let none_atom: u32 = xproto::AtomEnum::NONE.into();
+    let targets: Vec<u32> = [prop1, prop2]
+        .into_iter()
+        .filter(|&atom| atom != none_atom)
+        .collect();
+    let mut atoms = current.to_vec();
+    match wm_hint_property_state {
+        WmHintPropertyState::Toggle => {
+            if !targets.is_empty() && targets.iter().all(|atom| atoms.contains(atom)) {
+                atoms.retain(|atom| !targets.contains(atom));
+            } else {
+                for atom in targets {
+                    if !atoms.contains(&atom) {
+                        atoms.push(atom);
+                    }
+                }
+            }
+        }
+    }
+    atoms
 }
 
 impl X11Window {
@@ -973,7 +1011,42 @@ impl X11Window {
         prop1: u32,
         prop2: u32,
     ) -> anyhow::Result<()> {
-        let state = self.0.state.borrow();
+        let state = self.0.state.borrow_mut();
+        if !state.mapped {
+            // EWMH `_NET_WM_STATE`: withdrawn windows must set the property directly before mapping
+            // (window managers such as Mutter ignore `_NET_WM_STATE` ClientMessages before MapWindow).
+            let reply = get_reply(
+                || "X11 GetProperty for _NET_WM_STATE failed.",
+                self.0.xcb.get_property(
+                    false,
+                    self.0.x_window,
+                    state.atoms._NET_WM_STATE,
+                    xproto::AtomEnum::ATOM,
+                    0,
+                    u32::MAX,
+                ),
+            )?;
+            let current: Vec<u32> = reply
+                .value
+                .chunks_exact(4)
+                .map(|chunk| u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect();
+            let updated =
+                update_pre_map_wm_state_atoms(&current, wm_hint_property_state, prop1, prop2);
+            check_reply(
+                failure_context,
+                self.0.xcb.change_property32(
+                    xproto::PropMode::REPLACE,
+                    self.0.x_window,
+                    state.atoms._NET_WM_STATE,
+                    xproto::AtomEnum::ATOM,
+                    &updated,
+                ),
+            )?;
+            xcb_flush(&self.0.xcb);
+            self.0.set_wm_properties(state)?;
+            return Ok(());
+        }
         let message = ClientMessageEvent::new(
             32,
             self.0.x_window,
@@ -1628,6 +1701,8 @@ impl PlatformWindow for X11Window {
             || "X11 MapWindow failed.",
             self.0.xcb.map_window(self.0.x_window),
         )?;
+        xcb_flush(&self.0.xcb);
+        self.0.state.borrow_mut().mapped = true;
         Ok(())
     }
 
@@ -1682,22 +1757,28 @@ impl PlatformWindow for X11Window {
     }
 
     fn zoom(&self) {
-        let state = self.0.state.borrow();
+        let (vert, horz) = {
+            let state = self.0.state.borrow();
+            (
+                state.atoms._NET_WM_STATE_MAXIMIZED_VERT,
+                state.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+            )
+        };
         self.set_wm_hints(
-            || "X11 SendEvent to maximize a window failed.",
+            || "X11 request to maximize a window failed.",
             WmHintPropertyState::Toggle,
-            state.atoms._NET_WM_STATE_MAXIMIZED_VERT,
-            state.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+            vert,
+            horz,
         )
         .log_err();
     }
 
     fn toggle_fullscreen(&self) {
-        let state = self.0.state.borrow();
+        let fullscreen = self.0.state.borrow().atoms._NET_WM_STATE_FULLSCREEN;
         self.set_wm_hints(
-            || "X11 SendEvent to fullscreen a window failed.",
+            || "X11 request to fullscreen a window failed.",
             WmHintPropertyState::Toggle,
-            state.atoms._NET_WM_STATE_FULLSCREEN,
+            fullscreen,
             xproto::AtomEnum::NONE.into(),
         )
         .log_err();
@@ -2061,5 +2142,48 @@ struct TrivialDeactivationHandler {
 impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
     fn deactivate_accessibility(&mut self) {
         (self.callback)();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WmHintPropertyState, update_pre_map_wm_state_atoms};
+    use x11rb::protocol::xproto;
+
+    #[test]
+    fn pre_map_wm_state_sets_and_toggles_maximized_preserving_existing_atoms() {
+        const MODAL: u32 = 10;
+        const MAX_VERT: u32 = 20;
+        const MAX_HORZ: u32 = 21;
+        const FULLSCREEN: u32 = 22;
+        let none: u32 = xproto::AtomEnum::NONE.into();
+
+        // Adding maximized on empty property sets both atoms.
+        let atoms =
+            update_pre_map_wm_state_atoms(&[], WmHintPropertyState::Toggle, MAX_VERT, MAX_HORZ);
+        assert_eq!(atoms, vec![MAX_VERT, MAX_HORZ]);
+
+        // Preserves existing atoms such as _NET_WM_STATE_MODAL.
+        let atoms = update_pre_map_wm_state_atoms(
+            &[MODAL],
+            WmHintPropertyState::Toggle,
+            MAX_VERT,
+            MAX_HORZ,
+        );
+        assert_eq!(atoms, vec![MODAL, MAX_VERT, MAX_HORZ]);
+
+        // Toggling again removes both maximized atoms while keeping MODAL.
+        let atoms = update_pre_map_wm_state_atoms(
+            &atoms,
+            WmHintPropertyState::Toggle,
+            MAX_VERT,
+            MAX_HORZ,
+        );
+        assert_eq!(atoms, vec![MODAL]);
+
+        // Single-atom toggle (fullscreen with NONE as prop2) ignores NONE.
+        let atoms =
+            update_pre_map_wm_state_atoms(&[], WmHintPropertyState::Toggle, FULLSCREEN, none);
+        assert_eq!(atoms, vec![FULLSCREEN]);
     }
 }

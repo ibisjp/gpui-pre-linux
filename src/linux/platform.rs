@@ -474,16 +474,47 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
                     "Open File"
                 };
 
-                let request = match ashpd::desktop::file_chooser::OpenFileRequest::default()
+                let mut request_builder = ashpd::desktop::file_chooser::OpenFileRequest::default()
                     .identifier(identifier.await)
                     .modal(true)
                     .title(title)
                     .accept_label(options.prompt.as_ref().map(gpui::SharedString::as_str))
                     .multiple(options.multiple)
-                    .directory(options.directories)
-                    .send()
-                    .await
-                {
+                    .directory(options.directories);
+
+                // Pass named filter groups and "All files" to the xdg-desktop-portal file chooser (modified by ibis inc.: K0189 D2-A).
+                if !options.filters.is_empty() && !options.directories {
+                    let mut portal_filters = Vec::with_capacity(options.filters.len());
+                    for f in &options.filters {
+                        let mut filter = ashpd::desktop::file_chooser::FileFilter::new(f.label.as_ref());
+                        if f.extensions.is_empty() {
+                            filter = filter.glob("*");
+                        } else {
+                            for ext in &f.extensions {
+                                if ext.is_empty() {
+                                    continue;
+                                }
+                                let mut pattern = String::from("*.");
+                                for ch in ext.chars() {
+                                    if ch.is_ascii_alphabetic() {
+                                        pattern.push('[');
+                                        pattern.push(ch.to_ascii_lowercase());
+                                        pattern.push(ch.to_ascii_uppercase());
+                                        pattern.push(']');
+                                    } else {
+                                        pattern.push(ch);
+                                    }
+                                }
+                                filter = filter.glob(&pattern);
+                            }
+                        }
+                        portal_filters.push(filter);
+                    }
+                    let first = portal_filters.first().cloned();
+                    request_builder = request_builder.filters(portal_filters).current_filter(first);
+                }
+
+                let request = match request_builder.send().await {
                     Ok(request) => request,
                     Err(err) => {
                         let result = match err {

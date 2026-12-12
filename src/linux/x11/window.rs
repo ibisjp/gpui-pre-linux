@@ -2081,6 +2081,13 @@ impl PlatformWindow for X11Window {
         client.update_ime_position(bounds);
     }
 
+    // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): ask XIM (IBus/Fcitx5) to reset/commit the active IC.
+    fn complete_ime_composition(&self) -> Option<String> {
+        let client = self.0.state.borrow().client.clone();
+        client.complete_ime_composition();
+        None
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.0.state.borrow().renderer.gpu_specs().into()
     }

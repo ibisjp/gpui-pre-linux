@@ -2136,6 +2136,18 @@ impl PlatformWindow for WaylandWindow {
         state.client.update_ime_position(bounds);
     }
 
+    // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): complete/reset the active Wayland IME composition.
+    fn complete_ime_composition(&self) -> Option<String> {
+        let client = {
+            let state = self.borrow();
+            if !state.active {
+                return None;
+            }
+            state.client.clone()
+        };
+        client.complete_ime_composition()
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.borrow().renderer.gpu_specs().into()
     }

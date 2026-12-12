@@ -272,6 +272,13 @@ impl X11ClientStatePtr {
         state.cursor_styles.remove(&x_window);
     }
 
+    // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): ask XIM (IBus/Fcitx5) to reset/commit the active IC.
+    pub fn complete_ime_composition(&self) {
+        if let Some(client) = self.get_client() {
+            client.reset_ime();
+        }
+    }
+
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let Some(client) = self.get_client() else {
             return;

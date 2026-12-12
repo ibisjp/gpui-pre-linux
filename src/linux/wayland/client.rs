@@ -683,6 +683,34 @@ impl WaylandClientStatePtr {
         client.borrow().ime_enabled
     }
 
+    // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): end the active zwp_text_input_v3
+    // composition (disable+commit then enable+commit without re-entering GPUI's input handler)
+    // or flush an active compose-key preedit sequence.
+    pub fn complete_ime_composition(&self) -> Option<String> {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        if state.composing
+            && let Some(text_input) = state.text_input.as_ref()
+        {
+            text_input.disable();
+            text_input.commit();
+            text_input.enable();
+            text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
+            text_input.commit();
+            state.composing = false;
+            state.ime_enabled = Some(true);
+            state.last_ime_cursor_rectangle = None;
+            return None;
+        }
+        if let (Some(text), Some(compose)) =
+            (state.pre_edit_text.take(), state.compose_state.as_mut())
+        {
+            compose.reset();
+            return (!text.is_empty()).then_some(text);
+        }
+        None
+    }
+
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let client = self.get_client();
         let mut state = client.borrow_mut();

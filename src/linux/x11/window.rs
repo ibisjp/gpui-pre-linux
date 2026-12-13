@@ -5,6 +5,9 @@
 // Modified by ibis inc. for ibisOffice (2026-12-13, K0184): set `_NET_WM_USER_TIME = 0`
 // (`CARDINAL` 32-bit) before `map_window` when `WindowParams.focus == false` so EWMH X11 WMs
 // do not focus or raise background windows.
+// Modified by ibis inc. for ibisOffice (2026-12-13, K0168): add `_XIM_PROTOCOL` atom, return
+// synchronous XIM commit text from `X11Window::complete_ime_composition`, and implement
+// `X11Window::has_os_ime_composition` for popup/over-the-spot XIM servers (Fcitx5).
 use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
@@ -92,6 +95,7 @@ x11rb::atom_manager! {
         _GTK_FRAME_EXTENTS,
         _GTK_EDGE_CONSTRAINTS,
         _NET_CLIENT_LIST_STACKING,
+        _XIM_PROTOCOL,
     }
 }
 
@@ -1342,6 +1346,7 @@ impl X11WindowStatePtr {
         }
     }
 
+    #[allow(dead_code)]
     pub fn handle_ime_unmark(&self) {
         if self.is_blocked() {
             return;
@@ -2081,11 +2086,18 @@ impl PlatformWindow for X11Window {
         client.update_ime_position(bounds);
     }
 
-    // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): ask XIM (IBus/Fcitx5) to reset/commit the active IC.
+    // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): ask XIM (IBus/Fcitx5) to reset/commit the active IC
+    // and return any committed string delivered synchronously in the reset round-trip.
     fn complete_ime_composition(&self) -> Option<String> {
         let client = self.0.state.borrow().client.clone();
-        client.complete_ime_composition();
-        None
+        client.complete_ime_composition()
+    }
+
+    // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): report active XIM composition including
+    // popup/over-the-spot XIM servers (Fcitx5) that do not emit `PreeditDraw`.
+    fn has_os_ime_composition(&self) -> bool {
+        let client = self.0.state.borrow().client.clone();
+        client.has_os_ime_composition()
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {

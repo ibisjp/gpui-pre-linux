@@ -2,6 +2,7 @@
 // `Request::ResetIc`, which zed-xim's `reset_ic` did).
 // Modified by ibis inc. for ibisOffice (2026-12-01, #349): the input style comes from XimHandler::input_style (chosen from the styles the server offers); over-the-spot brings the spot to the caret before each key press.
 // Modified by ibis inc. for ibisOffice (2026-12-05): the `InputStyle` import is used (it was unused: the one use named it by its path).
+// Modified by ibis inc. for ibisOffice (2026-12-13, K0168): do not reset/unmark XIM on `XinputButtonPress` before delivering `MouseDown` to the app (the app calls `complete_ime_composition` before moving focus), track popup/over-the-spot XIM (`PREEDIT_POSITION`, e.g. Fcitx5) via `has_os_ime_composition`, and synchronously collect XIM `ResetIc` commit replies in `complete_ime_composition`.
 use anyhow::{Context as _, anyhow};
 use ashpd::WindowIdentifier;
 use calloop::{
@@ -17,7 +18,7 @@ use log::Level;
 use smallvec::SmallVec;
 use std::{
     cell::{RefCell, RefMut},
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     ops::Deref,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -222,6 +223,8 @@ pub struct X11ClientState {
     pub(crate) compose_state: Option<xkbc::compose::State>,
     pub(crate) pre_edit_text: Option<String>,
     pub(crate) composing: bool,
+    pub(crate) popup_ime_dirty: bool,
+    pub(crate) deferred_x11_events: VecDeque<Event>,
     pub(crate) pre_key_char_down: Option<Keystroke>,
     pub(crate) cursor_handle: cursor::Handle,
     pub(crate) cursor_styles: HashMap<xproto::Window, CursorStyle>,
@@ -272,11 +275,17 @@ impl X11ClientStatePtr {
         state.cursor_styles.remove(&x_window);
     }
 
-    // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): ask XIM (IBus/Fcitx5) to reset/commit the active IC.
-    pub fn complete_ime_composition(&self) {
-        if let Some(client) = self.get_client() {
-            client.reset_ime();
-        }
+    // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): ask XIM (IBus/Fcitx5) to reset/commit the active IC
+    // and synchronously collect any committed text before focus moves.
+    pub fn complete_ime_composition(&self) -> Option<String> {
+        self.get_client()?.complete_ime_composition()
+    }
+
+    // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): whether XIM may hold an active composition
+    // (either on-the-spot `composing` or over-the-spot `popup_ime_dirty` such as Fcitx5).
+    pub fn has_os_ime_composition(&self) -> bool {
+        self.get_client()
+            .is_some_and(|client| client.has_os_ime_composition())
     }
 
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -571,6 +580,8 @@ impl X11Client {
             pre_edit_text: None,
             pre_key_char_down: None,
             composing: false,
+            popup_ime_dirty: false,
+            deferred_x11_events: VecDeque::new(),
 
             cursor_handle,
             cursor_styles: HashMap::default(),
@@ -602,8 +613,18 @@ impl X11Client {
             // details, this deduplicates them.
             let mut last_keymap_change_event: Option<Event> = None;
 
+            let mut deferred = {
+                let mut state = self.0.borrow_mut();
+                std::mem::take(&mut state.deferred_x11_events)
+            };
+
             loop {
-                match xcb_connection.poll_for_event() {
+                let polled = if let Some(event) = deferred.pop_front() {
+                    Ok(Some(event))
+                } else {
+                    xcb_connection.poll_for_event()
+                };
+                match polled {
                     Ok(Some(event)) => {
                         match event {
                             Event::Expose(expose_event) => {
@@ -795,9 +816,106 @@ impl X11Client {
         state.restore_xim(ximc, xim_handler);
     }
 
+    pub fn has_os_ime_composition(&self) -> bool {
+        let state = self.0.borrow();
+        state.ximc.is_some() && (state.composing || state.popup_ime_dirty)
+    }
+
+    // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): send XIM `Request::ResetIc` and synchronously
+    // drain XIM replies (up to `XIM_RESET_REPLY_TIMEOUT`) so both on-the-spot (IBus) and popup/over-the-spot
+    // (Fcitx5) IMEs deliver their committed text before focus moves, without dropping non-XIM X11 events.
+    pub fn complete_ime_composition(&self) -> Option<String> {
+        let (xcb_connection, xim_protocol_atom, mut ximc, mut xim_handler) = {
+            let mut state = self.0.borrow_mut();
+            let was_active = state.composing || state.popup_ime_dirty;
+            state.composing = false;
+            state.popup_ime_dirty = false;
+            if !was_active {
+                return None;
+            }
+            let xcb = Rc::clone(&state.xcb_connection);
+            let atom = state.atoms._XIM_PROTOCOL;
+            let Some((ximc, xim_handler)) = state.take_xim() else {
+                return None;
+            };
+            (xcb, atom, ximc, xim_handler)
+        };
+
+        let reset_sent = ximc
+            .send_req(Request::ResetIc {
+                input_method_id: xim_handler.im_id,
+                input_context_id: xim_handler.ic_id,
+            })
+            .is_ok();
+
+        let mut committed = String::new();
+        let mut reply_text: Option<String> = None;
+        let mut deferred = VecDeque::new();
+
+        if reset_sent {
+            let deadline = Instant::now() + XIM_RESET_REPLY_TIMEOUT;
+            loop {
+                match xcb_connection.poll_for_event() {
+                    Ok(Some(event)) => {
+                        let is_xim_msg = matches!(
+                            &event,
+                            Event::ClientMessage(msg) if msg.type_ == xim_protocol_atom
+                        );
+                        if is_xim_msg {
+                            let mut saw_reset_reply = false;
+                            if let Event::ClientMessage(msg) = &event
+                                && let Some(text_opt) =
+                                    peek_reset_ic_reply(&xcb_connection, msg)
+                            {
+                                saw_reset_reply = true;
+                                if reply_text.is_none() {
+                                    reply_text = text_opt;
+                                }
+                            }
+                            let filtered = ximc.filter_event(&event, &mut xim_handler);
+                            if let Some(cb) = xim_handler.last_callback_event.take() {
+                                match cb {
+                                    XimCallbackEvent::XimCommitEvent(_, text) => {
+                                        committed.push_str(&text);
+                                    }
+                                    XimCallbackEvent::XimPreeditEvent(_, _) => {}
+                                    XimCallbackEvent::XimXEvent(ev) => deferred.push_back(ev),
+                                }
+                            }
+                            if filtered.is_err() || saw_reset_reply {
+                                break;
+                            }
+                        } else {
+                            deferred.push_back(event);
+                        }
+                    }
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        let mut state = self.0.borrow_mut();
+        state.restore_xim(ximc, xim_handler);
+        state.deferred_x11_events.extend(deferred);
+        drop(state);
+
+        if !committed.is_empty() {
+            Some(committed)
+        } else {
+            reply_text.filter(|t| !t.is_empty())
+        }
+    }
+
     pub fn reset_ime(&self) {
         let mut state = self.0.borrow_mut();
         state.composing = false;
+        state.popup_ime_dirty = false;
         if let Some(mut ximc) = state.ximc.take() {
             if let Some(xim_handler) = state.xim_handler.as_ref() {
                 ximc.send_req(Request::ResetIc { input_method_id: xim_handler.im_id, input_context_id: xim_handler.ic_id }).ok();
@@ -1178,12 +1296,14 @@ impl X11Client {
                     px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
                 );
 
-                if state.composing && state.ximc.is_some() {
-                    drop(state);
-                    self.reset_ime();
-                    window.handle_ime_unmark();
-                    state = self.0.borrow_mut();
-                } else if let Some(text) = state.pre_edit_text.take() {
+                // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): do not reset/unmark XIM here before
+                // delivering `MouseDown` to the app; the app completes the IME composition before moving focus
+                // via `PlatformWindow::complete_ime_composition`. Only flush non-XIM compose-table pre-edit text.
+                if should_commit_compose_table_on_button_press(
+                    state.ximc.is_some(),
+                    state.pre_edit_text.is_some(),
+                ) && let Some(text) = state.pre_edit_text.take()
+                {
                     if let Some(compose_state) = state.compose_state.as_mut() {
                         compose_state.reset();
                     }
@@ -1448,6 +1568,9 @@ impl X11Client {
     fn handle_xim_callback_event(&self, event: XimCallbackEvent) {
         match event {
             XimCallbackEvent::XimXEvent(event) => {
+                if matches!(event, Event::KeyPress(_)) {
+                    self.0.borrow_mut().popup_ime_dirty = false;
+                }
                 self.handle_event(event);
             }
             XimCallbackEvent::XimCommitEvent(window, text) => {
@@ -1496,6 +1619,10 @@ impl X11Client {
                     ximc.set_ic_values(xim_handler.im_id, xim_handler.ic_id, ic_attributes)
                         .log_err();
                 }
+                let is_popup_key_press = popup_ime_key_forwarded(
+                    matches!(event, xproto::KeyPressEvent { response_type: xproto::KEY_PRESS_EVENT, .. }),
+                    xim_handler.input_style,
+                );
                 ximc.forward_event(
                     xim_handler.im_id,
                     xim_handler.ic_id,
@@ -1505,6 +1632,9 @@ impl X11Client {
                 .context("X11: Failed to forward XIM event")
                 .log_err();
                 let mut state = self.0.borrow_mut();
+                if is_popup_key_press {
+                    state.popup_ime_dirty = true;
+                }
                 state.restore_xim(ximc, xim_handler);
                 drop(state);
             }
@@ -1522,6 +1652,7 @@ impl X11Client {
         };
         let mut state = self.0.borrow_mut();
         state.composing = false;
+        state.popup_ime_dirty = false;
         drop(state);
         window.handle_ime_commit(text);
         Some(())
@@ -3186,5 +3317,92 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    #[test]
+    fn k0168_button_press_does_not_flush_xim_before_app_handles_mousedown() {
+        assert!(!should_commit_compose_table_on_button_press(true, true));
+        assert!(!should_commit_compose_table_on_button_press(true, false));
+        assert!(should_commit_compose_table_on_button_press(false, true));
+        assert!(!should_commit_compose_table_on_button_press(false, false));
+    }
+
+    #[test]
+    fn k0168_popup_ime_tracks_only_over_the_spot_key_presses() {
+        let fcitx5 = InputStyle::PREEDIT_POSITION | InputStyle::STATUS_NOTHING;
+        let ibus = InputStyle::PREEDIT_CALLBACKS | InputStyle::STATUS_NOTHING;
+        assert!(popup_ime_key_forwarded(true, fcitx5));
+        assert!(!popup_ime_key_forwarded(false, fcitx5));
+        assert!(!popup_ime_key_forwarded(true, ibus));
+    }
+
+    #[test]
+    fn k0168_decode_xim_reset_ic_reply_utf8_and_ctext() {
+        assert_eq!(decode_xim_utf8_ctext(b""), None);
+        assert_eq!(
+            decode_xim_utf8_ctext(b"\x1b%G\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\x1b%@").as_deref(),
+            Some("日本語")
+        );
+        assert_eq!(
+            decode_xim_utf8_ctext("日本語".as_bytes()).as_deref(),
+            Some("日本語")
+        );
+    }
+}
+
+/// Bounded wait for a local XIM server (`ibus-x11` / `fcitx5`) to reply to `Request::ResetIc`
+/// during `X11Client::complete_ime_composition` before focus moves (K0168).
+const XIM_RESET_REPLY_TIMEOUT: Duration = Duration::from_millis(60);
+
+/// Returns whether `XinputButtonPress` should flush the non-XIM compose-table pre-edit text.
+/// XIM sessions are completed by the application via `PlatformWindow::complete_ime_composition`
+/// before focus moves (K0168).
+fn should_commit_compose_table_on_button_press(has_xim: bool, has_compose_preedit: bool) -> bool {
+    !has_xim && has_compose_preedit
+}
+
+/// Returns whether forwarding an X11 key event to XIM may have started or updated an unmarked
+/// popup/over-the-spot composition (`PREEDIT_POSITION`, e.g. Fcitx5).
+fn popup_ime_key_forwarded(is_key_press: bool, input_style: InputStyle) -> bool {
+    is_key_press && input_style.contains(InputStyle::PREEDIT_POSITION)
+}
+
+/// Decodes a UTF-8 or UTF-8 Compound Text (`ESC % G ... ESC % @`) payload from `XIM_RESET_IC_REPLY`.
+fn decode_xim_utf8_ctext(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if let Some(rest) = bytes.strip_prefix(b"\x1b%G") {
+        let body = rest.strip_suffix(b"\x1b%@").unwrap_or(rest);
+        return str::from_utf8(body).ok().filter(|s| !s.is_empty()).map(str::to_string);
+    }
+    if !bytes.contains(&0x1b) {
+        return str::from_utf8(bytes).ok().filter(|s| !s.is_empty()).map(str::to_string);
+    }
+    None
+}
+
+/// Peeks an incoming `_XIM_PROTOCOL` `ClientMessage` without deleting any X11 property, returning
+/// `Some(decoded_text)` iff the message is `Request::ResetIcReply`.
+fn peek_reset_ic_reply(
+    xcb: &Rc<XCBConnection>,
+    msg: &ClientMessageEvent,
+) -> Option<Option<String>> {
+    let raw: Vec<u8> = if msg.format == 32 {
+        let [length, atom, ..] = msg.data.as_data32();
+        let reply = xcb
+            .get_property(false, msg.window, atom, AtomEnum::ANY, 0, length)
+            .ok()?
+            .reply()
+            .ok()?;
+        reply.value
+    } else if msg.format == 8 {
+        msg.data.as_data8().to_vec()
+    } else {
+        return None;
+    };
+    match xim::read(&raw).ok()? {
+        Request::ResetIcReply { preedit_string, .. } => Some(decode_xim_utf8_ctext(&preedit_string)),
+        _ => None,
     }
 }

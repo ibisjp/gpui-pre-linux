@@ -4,6 +4,7 @@
 // Modified by ibis inc. for ibisOffice (2026-12-05): the `InputStyle` import is used (it was unused: the one use named it by its path).
 // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): do not reset/unmark XIM on `XinputButtonPress` before delivering `MouseDown` to the app (the app calls `complete_ime_composition` before moving focus), track popup/over-the-spot XIM (`PREEDIT_POSITION`, e.g. Fcitx5) via `has_os_ime_composition`, and synchronously collect XIM `ResetIc` commit replies in `complete_ime_composition`.
 // Modified by ibis inc. for ibisOffice (2026-12-22, #349): prefer Fcitx5 D-Bus InputMethod1/InputContext1 on X11 when Fcitx5 is configured so composing text renders inline even with Fcitx5's default XIM setting (UseOnTheSpot=False), falling back to XIM for IBus and other IMEs.
+// Modified by ibis inc. for ibisOffice (2026-12-22, #472): read XSettings (`Gdk/WindowScalingFactor`, `Gdk/UnscaledDPI`, `Xft/DPI`) in `get_scale_factor` before `Xft.dpi`.
 use anyhow::{Context as _, anyhow};
 use ashpd::WindowIdentifier;
 use calloop::{
@@ -53,6 +54,7 @@ use super::{
     fcitx5::{Fcitx5Client, Fcitx5Event, keystroke_from_fcitx_forward},
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
     pressed_button_from_mask, xcb_flush,
+    xsettings::get_xsettings_scale_factor,
 };
 
 use crate::linux::{
@@ -2927,7 +2929,12 @@ fn get_scale_factor(
         DpiMode::NotSet => {}
     }
 
-    // TODO: Use scale factor from XSettings here
+    if let Some(scale) = get_xsettings_scale_factor(connection, screen_index)
+        && valid_scale_factor(scale)
+    {
+        log::info!("Using scale factor from XSettings: {}", scale);
+        return scale;
+    }
 
     if let Some(dpi) = resource_database
         .get_value::<f32>("Xft.dpi", "Xft.dpi")

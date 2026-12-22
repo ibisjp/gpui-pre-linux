@@ -74,6 +74,7 @@ x11 = [
     "x11-clipboard",
     "filedescriptor",
     "open",
+    "zbus",
     "scap?/x11",
 ]
 
@@ -285,6 +286,14 @@ optional = true
 version = "0.8.0"
 optional = true
 default-features = false
+
+# Modified by ibis inc. for ibisOffice (2026-12-22, #349): use Fcitx5's D-Bus InputMethod1/InputContext1
+# protocol on X11 so preedit renders inline even with Fcitx5's default XIM setting (UseOnTheSpot=False).
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.zbus]
+version = "5"
+default-features = false
+features = ["blocking-api"]
+optional = true
 
 [lints.clippy]
 dbg_macro = "deny"

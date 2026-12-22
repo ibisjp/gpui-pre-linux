@@ -3,6 +3,7 @@
 // Modified by ibis inc. for ibisOffice (2026-12-01, #349): the input style comes from XimHandler::input_style (chosen from the styles the server offers); over-the-spot brings the spot to the caret before each key press.
 // Modified by ibis inc. for ibisOffice (2026-12-05): the `InputStyle` import is used (it was unused: the one use named it by its path).
 // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): do not reset/unmark XIM on `XinputButtonPress` before delivering `MouseDown` to the app (the app calls `complete_ime_composition` before moving focus), track popup/over-the-spot XIM (`PREEDIT_POSITION`, e.g. Fcitx5) via `has_os_ime_composition`, and synchronously collect XIM `ResetIc` commit replies in `complete_ime_composition`.
+// Modified by ibis inc. for ibisOffice (2026-12-22, #349): prefer Fcitx5 D-Bus InputMethod1/InputContext1 on X11 when Fcitx5 is configured so composing text renders inline even with Fcitx5's default XIM setting (UseOnTheSpot=False), falling back to XIM for IBus and other IMEs.
 use anyhow::{Context as _, anyhow};
 use ashpd::WindowIdentifier;
 use calloop::{
@@ -49,6 +50,7 @@ use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
     XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
+    fcitx5::{Fcitx5Client, Fcitx5Event, keystroke_from_fcitx_forward},
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
     pressed_button_from_mask, xcb_flush,
 };
@@ -213,6 +215,7 @@ pub struct X11ClientState {
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
+    pub(crate) fcitx5: Option<Fcitx5Client>,
     pub modifiers: Modifiers,
     pub capslock: Capslock,
     // TODO: Can the other updates to `modifiers` be removed so that this is unnecessary?
@@ -293,6 +296,21 @@ impl X11ClientStatePtr {
             return;
         };
         let mut state = client.0.borrow_mut();
+        if let Some(fcitx5) = state.fcitx5.as_ref() {
+            let sf = state.scale_factor;
+            let win_origin = state
+                .keyboard_focused_window
+                .and_then(|wid| state.windows.get(&wid))
+                .map(|w| w.window.window_origin())
+                .unwrap_or_default();
+            fcitx5.set_cursor_rect(
+                ((f32::from(win_origin.x) + f32::from(bounds.origin.x)) * sf) as i32,
+                ((f32::from(win_origin.y) + f32::from(bounds.origin.y)) * sf) as i32,
+                (f32::from(bounds.size.width) * sf).max(1.0) as i32,
+                (f32::from(bounds.size.height) * sf).max(1.0) as i32,
+            );
+            return;
+        }
         if state.composing || state.ximc.is_none() {
             return;
         }
@@ -490,11 +508,20 @@ impl X11Client {
 
         let xcb_connection = Rc::new(xcb_connection);
 
-        let ximc = X11rbClient::init(Rc::clone(&xcb_connection), x_root_index, None).ok();
-        let xim_handler = if ximc.is_some() {
-            Some(XimHandler::new())
+        let (fcitx_ping, fcitx_ping_source) =
+            calloop::ping::make_ping().context("Failed to initialize Fcitx5 ping source")?;
+        let fcitx5 = Fcitx5Client::connect(fcitx_ping);
+        let (ximc, xim_handler) = if fcitx5.is_some() {
+            handle
+                .insert_source(fcitx_ping_source, |_, _, client| {
+                    client.drain_fcitx5_events();
+                })
+                .map_err(|err| anyhow!("Failed to initialize Fcitx5 event source: {err:?}"))?;
+            (None, None)
         } else {
-            None
+            let ximc = X11rbClient::init(Rc::clone(&xcb_connection), x_root_index, None).ok();
+            let xim_handler = ximc.as_ref().map(|_| XimHandler::new());
+            (ximc, xim_handler)
         };
 
         // Safety: Safe if xcb::Connection always returns a valid fd
@@ -575,6 +602,7 @@ impl X11Client {
             keyboard_layout,
             ximc,
             xim_handler,
+            fcitx5,
 
             compose_state,
             pre_edit_text: None,
@@ -706,6 +734,18 @@ impl X11Client {
 
             for event in events.into_iter() {
                 let mut state = self.0.borrow_mut();
+                if state.fcitx5.is_some() {
+                    drop(state);
+                    match event {
+                        Event::KeyPress(_) | Event::KeyRelease(_) => {
+                            self.fcitx5_handle_key_event(event);
+                        }
+                        other => {
+                            self.handle_event(other);
+                        }
+                    }
+                    continue;
+                }
                 if !state.has_xim() {
                     drop(state);
                     self.handle_event(event);
@@ -774,6 +814,10 @@ impl X11Client {
 
     pub fn enable_ime(&self) {
         let mut state = self.0.borrow_mut();
+        if let Some(fcitx5) = state.fcitx5.as_ref() {
+            fcitx5.focus_in();
+            return;
+        }
         if !state.has_xim() {
             return;
         }
@@ -818,13 +862,27 @@ impl X11Client {
 
     pub fn has_os_ime_composition(&self) -> bool {
         let state = self.0.borrow();
-        state.ximc.is_some() && (state.composing || state.popup_ime_dirty)
+        (state.fcitx5.is_some() && state.composing)
+            || (state.ximc.is_some() && (state.composing || state.popup_ime_dirty))
     }
 
     // Modified by ibis inc. for ibisOffice (2026-12-13, K0168): send XIM `Request::ResetIc` and synchronously
     // drain XIM replies (up to `XIM_RESET_REPLY_TIMEOUT`) so both on-the-spot (IBus) and popup/over-the-spot
     // (Fcitx5) IMEs deliver their committed text before focus moves, without dropping non-XIM X11 events.
     pub fn complete_ime_composition(&self) -> Option<String> {
+        {
+            let mut state = self.0.borrow_mut();
+            if state.fcitx5.is_some() {
+                let was_active = state.composing;
+                state.composing = false;
+                state.popup_ime_dirty = false;
+                if !was_active {
+                    return None;
+                }
+                let committed = state.fcitx5.as_ref().and_then(Fcitx5Client::commit_composition);
+                return committed;
+            }
+        }
         let (xcb_connection, xim_protocol_atom, mut ximc, mut xim_handler) = {
             let mut state = self.0.borrow_mut();
             let was_active = state.composing || state.popup_ime_dirty;
@@ -916,6 +974,12 @@ impl X11Client {
         let mut state = self.0.borrow_mut();
         state.composing = false;
         state.popup_ime_dirty = false;
+        if let Some(fcitx5) = state.fcitx5.as_ref() {
+            fcitx5.focus_out();
+            drop(state);
+            self.drain_fcitx5_events();
+            return;
+        }
         if let Some(mut ximc) = state.ximc.take() {
             if let Some(xim_handler) = state.xim_handler.as_ref() {
                 ximc.send_req(Request::ResetIc { input_method_id: xim_handler.im_id, input_context_id: xim_handler.ic_id }).ok();
@@ -1643,6 +1707,94 @@ impl X11Client {
             }
         }
         Some(())
+    }
+
+    fn fcitx5_handle_key_event(&self, event: Event) -> Option<()> {
+        let (is_release, detail, key_state, time) = match &event {
+            Event::KeyPress(ev) => (false, ev.detail, u16::from(ev.state) as u32, ev.time),
+            Event::KeyRelease(ev) => (true, ev.detail, u16::from(ev.state) as u32, ev.time),
+            _ => return None,
+        };
+        let handled = {
+            let mut state = self.0.borrow_mut();
+            let keyval = state.xkb.key_get_one_sym(detail.into()).raw();
+            if !is_release {
+                state.pre_key_char_down =
+                    Some(keystroke_from_xkb(&state.xkb, state.modifiers, detail.into()));
+            }
+            let Some(fcitx5) = state.fcitx5.as_ref() else {
+                drop(state);
+                self.handle_event(event);
+                return Some(());
+            };
+            fcitx5.process_key_event(keyval, detail as u32, key_state, is_release, time)
+        };
+        self.drain_fcitx5_events();
+        match handled {
+            Ok(true) => {}
+            Ok(false) => {
+                self.handle_event(event);
+            }
+            Err(err) => {
+                log::warn!("Fcitx5 ProcessKeyEvent failed, falling back to X11 key event: {err:?}");
+                self.handle_event(event);
+            }
+        }
+        Some(())
+    }
+
+    fn drain_fcitx5_events(&self) {
+        let (events, focused_window) = {
+            let state = self.0.borrow();
+            let Some(fcitx5) = state.fcitx5.as_ref() else {
+                return;
+            };
+            (fcitx5.drain_events(), state.keyboard_focused_window)
+        };
+        let Some(window) = focused_window.and_then(|wid| self.get_window(wid)) else {
+            return;
+        };
+        for ev in events {
+            match ev {
+                Fcitx5Event::Commit(text) => {
+                    {
+                        let mut state = self.0.borrow_mut();
+                        state.composing = false;
+                        state.popup_ime_dirty = false;
+                    }
+                    window.handle_ime_commit(text);
+                }
+                Fcitx5Event::Preedit(text) => {
+                    {
+                        let mut state = self.0.borrow_mut();
+                        state.composing = !text.is_empty();
+                    }
+                    window.handle_ime_preedit(text);
+                }
+                Fcitx5Event::ForwardKey {
+                    keyval,
+                    state: key_state,
+                    is_release,
+                } => {
+                    if !is_release {
+                        let modifiers = Modifiers {
+                            shift: (key_state & (1 << 0)) != 0,
+                            control: (key_state & (1 << 2)) != 0,
+                            alt: (key_state & (1 << 3)) != 0,
+                            platform: (key_state & (1 << 6)) != 0,
+                            function: false,
+                        };
+                        let keysym = xkbc::Keysym::from(keyval);
+                        let keystroke = keystroke_from_fcitx_forward(keysym, modifiers);
+                        window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+                            keystroke,
+                            is_held: false,
+                            prefer_character_input: false,
+                        }));
+                    }
+                }
+            }
+        }
     }
 
     fn xim_handle_commit(&self, window: xproto::Window, text: String) -> Option<()> {

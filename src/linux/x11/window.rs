@@ -1375,6 +1375,12 @@ impl X11WindowStatePtr {
         }
     }
 
+    /// Modified by ibis inc. for ibisOffice (2026-12-22, #349): expose window origin without
+    /// wrapping `X11Window` (whose `Drop` destroys the window's renderer).
+    pub(crate) fn window_origin(&self) -> Point<Pixels> {
+        self.state.borrow().bounds.origin
+    }
+
     pub fn get_ime_area(&self) -> Option<Bounds<ScaledPixels>> {
         let mut state = self.state.borrow_mut();
         let scale_factor = state.scale_factor;

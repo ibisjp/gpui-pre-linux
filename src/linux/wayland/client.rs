@@ -2518,14 +2518,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 match button_state {
                     wl_pointer::ButtonState::Pressed => {
                         if let Some(window) = state.keyboard_focused_window.clone() {
-                            if state.composing && state.text_input.is_some() {
-                                drop(state);
-                                // text_input_v3 don't have something like a reset function
-                                this.disable_ime();
-                                this.enable_ime();
-                                window.handle_ime(ImeInput::UnmarkText);
-                                state = client.borrow_mut();
-                            } else if let (Some(text), Some(compose)) =
+                            // Modified by ibis inc. (K0401, as X11 has since K0168): the composition is not ended here. The app ends it on
+                            // MouseDown with `complete_ime_composition`; unmarking first lost the composed text.
+                            if let (Some(text), Some(compose)) =
                                 (state.pre_edit_text.take(), state.compose_state.as_mut())
                             {
                                 compose.reset();
@@ -3492,13 +3487,8 @@ impl WaylandClientStatePtr {
             state.serial_tracker.update(SerialKind::MousePress, serial);
         }
         if state.keyboard_focused_window.is_some() {
-            if state.composing && state.text_input.is_some() {
-                drop(state);
-                self.disable_ime();
-                self.enable_ime();
-                window.handle_ime(ImeInput::UnmarkText);
-                state = client.borrow_mut();
-            } else if let (Some(text), Some(compose)) =
+            // As for the pointer: the app ends the composition on MouseDown (modified by ibis inc., K0401).
+            if let (Some(text), Some(compose)) =
                 (state.pre_edit_text.take(), state.compose_state.as_mut())
             {
                 compose.reset();

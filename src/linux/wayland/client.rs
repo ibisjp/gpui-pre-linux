@@ -2076,9 +2076,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     if let Some(ref mut compose) = state.compose_state {
                         compose.reset();
                     }
-                    state.pre_edit_text.take();
+                    let compose_key = state.pre_edit_text.take().is_some();
                     drop(state);
-                    window.handle_ime(ImeInput::DeleteText);
+                    // Modified by ibis inc. (K0401): what the input method composes is not deleted; the app puts it in when it hears that
+                    // the window is no longer active (K0168), and a commit that comes after this has no window to go to.
+                    if compose_key {
+                        window.handle_ime(ImeInput::DeleteText);
+                    }
                     window.set_focused(false);
                 }
             }

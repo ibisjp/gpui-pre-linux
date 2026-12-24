@@ -1842,7 +1842,16 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.borrow_mut().input_handler = Some(input_handler);
+        let client = {
+            let mut state = self.borrow_mut();
+            state.input_handler = Some(input_handler);
+            state.active.then(|| state.client.clone())
+        };
+        // Set at each drawing: the selection may have changed without `update_ime_position` (Shift and an arrow), and the input method has to
+        // know it before its reconversion key comes. Sent only when it differs (modified by ibis inc., ibisOffice K0401).
+        if let Some(client) = client {
+            client.request_ime_surrounding_sync();
+        }
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {

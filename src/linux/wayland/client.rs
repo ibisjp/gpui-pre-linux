@@ -700,7 +700,7 @@ impl WaylandClientStatePtr {
 
     /// Asks for `sync_ime_surrounding` on the next turn of the event loop. The callers run while
     /// the window is being updated (the input handler cannot be asked then).
-    fn request_ime_surrounding_sync(&self) {
+    pub(super) fn request_ime_surrounding_sync(&self) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
         if state.ime_surrounding_sync_pending || state.text_input.is_none() {

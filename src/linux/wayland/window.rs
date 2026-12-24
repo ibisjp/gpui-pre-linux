@@ -1466,6 +1466,11 @@ impl WaylandWindowStatePtr {
             if input_handler.marked_text_range().is_some() {
                 return None;
             }
+            // Of a password or a key nothing goes to the input method, not even its length; the empty text also takes the place of what the field before
+            // had, which the input method would ask to delete here (K0401; modified by ibis inc.).
+            if input_handler.hides_text() {
+                return Some(Default::default());
+            }
             let selection = input_handler.selected_text_range(false)?;
             let mut adjusted = None;
             let wanted = query_range(&selection.range);

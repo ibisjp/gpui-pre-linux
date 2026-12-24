@@ -18,7 +18,7 @@ const CONTEXT_UTF16: usize = 1300;
 /// The most UTF-16 units of the selection itself that are asked for (the rest cannot be sent anyway).
 const MAX_SELECTION_UTF16: usize = 1300;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SurroundingText {
     pub text: String,
     /// Byte offset of the cursor (the moving end of the selection) in `text`.

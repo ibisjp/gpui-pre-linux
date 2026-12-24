@@ -33,6 +33,7 @@ use wayland_client::protocol::{
 };
 // Modified by ibis inc.: tablet (pen) and touch input.
 use super::pen_input::{self, PenButton, TouchTracker};
+use super::surrounding_text::SurroundingText;
 use wayland_protocols::wp::tablet::zv2::client::{
     zwp_tablet_manager_v2, zwp_tablet_pad_dial_v2, zwp_tablet_pad_group_v2, zwp_tablet_pad_ring_v2,
     zwp_tablet_pad_strip_v2, zwp_tablet_pad_v2, zwp_tablet_seat_v2, zwp_tablet_tool_v2,
@@ -56,7 +57,7 @@ use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_source_v1,
 };
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
-    ContentHint, ContentPurpose,
+    ChangeCause, ContentHint, ContentPurpose,
 };
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3, zwp_text_input_v3,
@@ -154,6 +155,19 @@ impl ImeCursorRectangleSink for zwp_text_input_v3::ZwpTextInputV3 {
     fn commit_ime_state(&self) {
         self.commit();
     }
+}
+
+fn send_ime_surrounding(
+    text_input: &zwp_text_input_v3::ZwpTextInputV3,
+    surrounding: &SurroundingText,
+    cause: ChangeCause,
+) {
+    text_input.set_surrounding_text(
+        surrounding.text.clone(),
+        surrounding.cursor,
+        surrounding.anchor,
+    );
+    text_input.set_text_change_cause(cause);
 }
 
 fn set_ime_cursor_rectangle(
@@ -351,6 +365,13 @@ pub(crate) struct WaylandClientState {
     ime_pre_edit: Option<String>,
     composing: bool,
     last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
+    // Surrounding text for IME reconversion (#182; modified by ibis inc.)
+    last_ime_surrounding: Option<SurroundingText>,
+    ime_surrounding_sync_pending: bool,
+    /// The text changed because of the input method's own commit or delete (text_change_cause).
+    ime_caused_change: bool,
+    ime_pending_commit: Option<String>,
+    ime_pending_delete: Option<(u32, u32)>,
     // Surface to Window mapping
     windows: HashMap<ObjectId, WaylandWindowStatePtr>,
     // Output to scale mapping
@@ -646,6 +667,10 @@ impl WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         state.ime_enabled = Some(true);
         state.last_ime_cursor_rectangle = None;
+        state.last_ime_surrounding = None;
+        state.ime_caused_change = false;
+        state.ime_pending_commit = None;
+        state.ime_pending_delete = None;
         let Some(text_input) = state.text_input.take() else {
             return;
         };
@@ -653,8 +678,13 @@ impl WaylandClientStatePtr {
         text_input.enable();
         text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
         let mut cursor_rectangle = None;
+        let mut surrounding = None;
         if let Some(window) = state.keyboard_focused_window.clone() {
             drop(state);
+            surrounding = window.get_ime_surrounding();
+            if let Some(surrounding) = &surrounding {
+                send_ime_surrounding(&text_input, surrounding, ChangeCause::Other);
+            }
             if let Some(area) = window.get_ime_area() {
                 let area = ImeCursorRectangle::from(area);
                 set_ime_cursor_rectangle(&text_input, area);
@@ -664,7 +694,55 @@ impl WaylandClientStatePtr {
         }
         text_input.commit();
         state.last_ime_cursor_rectangle = cursor_rectangle;
+        state.last_ime_surrounding = surrounding;
         state.text_input = Some(text_input);
+    }
+
+    /// Asks for `sync_ime_surrounding` on the next turn of the event loop. The callers run while
+    /// the window is being updated (the input handler cannot be asked then).
+    fn request_ime_surrounding_sync(&self) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        if state.ime_surrounding_sync_pending || state.text_input.is_none() {
+            return;
+        }
+        state.ime_surrounding_sync_pending = true;
+        state.loop_handle.insert_idle(|this: &mut WaylandClientStatePtr| {
+            this.sync_ime_surrounding();
+        });
+    }
+
+    /// Sends the text around the cursor and the selection to the input method when they differ
+    /// from what was sent last, so that it can start a reconversion (#182; modified by ibis inc.).
+    pub fn sync_ime_surrounding(&self) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        state.ime_surrounding_sync_pending = false;
+        if state.ime_enabled != Some(true) || state.composing {
+            return;
+        }
+        let (Some(text_input), Some(window)) = (
+            state.text_input.clone(),
+            state.keyboard_focused_window.clone(),
+        ) else {
+            return;
+        };
+        drop(state);
+        let Some(surrounding) = window.get_ime_surrounding() else {
+            return;
+        };
+        let mut state = client.borrow_mut();
+        if state.last_ime_surrounding.as_ref() == Some(&surrounding) {
+            return;
+        }
+        let cause = if std::mem::take(&mut state.ime_caused_change) {
+            ChangeCause::InputMethod
+        } else {
+            ChangeCause::Other
+        };
+        send_ime_surrounding(&text_input, &surrounding, cause);
+        text_input.commit();
+        state.last_ime_surrounding = Some(surrounding);
     }
 
     pub fn disable_ime(&self) {
@@ -700,6 +778,15 @@ impl WaylandClientStatePtr {
             state.composing = false;
             state.ime_enabled = Some(true);
             state.last_ime_cursor_rectangle = None;
+            // The caller puts the composed text in, so what the input method had sent for the next `Done` must not be
+            // put in too; `enable` also cleared the surrounding text, which is sent again (#182 with K0168; modified by ibis inc.).
+            state.ime_pre_edit = None;
+            state.ime_pending_commit = None;
+            state.ime_pending_delete = None;
+            state.ime_caused_change = false;
+            state.last_ime_surrounding = None;
+            drop(state);
+            self.request_ime_surrounding_sync();
             return None;
         }
         if let (Some(text), Some(compose)) =
@@ -712,6 +799,8 @@ impl WaylandClientStatePtr {
     }
 
     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        // The cursor or the selection moved: the surrounding text may have changed too.
+        self.request_ime_surrounding_sync();
         let client = self.get_client();
         let mut state = client.borrow_mut();
         if state.pre_edit_text.is_some() {
@@ -1060,6 +1149,11 @@ impl WaylandClient {
             ime_pre_edit: None,
             composing: false,
             last_ime_cursor_rectangle: None,
+            last_ime_surrounding: None,
+            ime_surrounding_sync_pending: false,
+            ime_caused_change: false,
+            ime_pending_commit: None,
+            ime_pending_delete: None,
             outputs: HashMap::default(),
             in_progress_outputs,
             wl_outputs,
@@ -2169,13 +2263,42 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 this.disable_ime();
             }
             zwp_text_input_v3::Event::CommitString { text } => {
-                state.composing = false;
+                // Applied in `Done`, after `delete_surrounding_text` (the protocol's order).
+                state.ime_pending_commit = text;
+            }
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                state.ime_pending_delete = Some((before_length, after_length));
+            }
+            zwp_text_input_v3::Event::PreeditString { text, .. } => {
+                state.composing = true;
+                state.ime_pre_edit = text;
+            }
+            zwp_text_input_v3::Event::Done { serial } => {
+                let last_serial = state.serial_tracker.get(SerialKind::InputMethod);
+                state.serial_tracker.update(SerialKind::InputMethod, serial);
+                // The protocol's order: delete the surrounding text, insert the commit string, then
+                // set the preedit (modified by ibis inc. for IME reconversion, #182).
+                let pending_delete = state.ime_pending_delete.take();
+                let pending_commit = state.ime_pending_commit.take();
+                if pending_commit.is_some() {
+                    // A commit with a new preedit (the first clause is committed, the rest is still composed): still composing.
+                    state.composing = state.ime_pre_edit.is_some();
+                }
+                if pending_delete.is_some() || pending_commit.is_some() {
+                    state.ime_caused_change = true;
+                }
                 let Some(window) = state.keyboard_focused_window.clone() else {
                     return;
                 };
+                drop(state);
 
-                if let Some(commit_text) = text {
-                    drop(state);
+                if let Some((before, after)) = pending_delete {
+                    window.delete_ime_surrounding(before, after);
+                }
+                if let Some(commit_text) = pending_commit {
                     // IBus Intercepts keys like `a`, `b`, but those keys are needed for vim mode.
                     // We should only send ASCII characters to Zed, otherwise a user could remap a letter like `か` or `相`.
                     if commit_text.len() == 1 {
@@ -2192,18 +2315,8 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                         window.handle_ime(ImeInput::InsertText(commit_text));
                     }
                 }
-            }
-            zwp_text_input_v3::Event::PreeditString { text, .. } => {
-                state.composing = true;
-                state.ime_pre_edit = text;
-            }
-            zwp_text_input_v3::Event::Done { serial } => {
-                let last_serial = state.serial_tracker.get(SerialKind::InputMethod);
-                state.serial_tracker.update(SerialKind::InputMethod, serial);
-                let Some(window) = state.keyboard_focused_window.clone() else {
-                    return;
-                };
 
+                let mut state = client.borrow_mut();
                 if let Some(text) = state.ime_pre_edit.take() {
                     drop(state);
                     window.handle_ime(ImeInput::SetMarkedText(text));
@@ -2221,6 +2334,9 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                     drop(state);
                     window.handle_ime(ImeInput::DeleteText);
                 }
+                // The text around the cursor may have changed; tell the input method (outside
+                // the event handler, which holds the client).
+                this.request_ime_surrounding_sync();
             }
             _ => {}
         }
